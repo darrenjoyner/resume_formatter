@@ -1,0 +1,49 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+env/
+venv/
+ENV/
+.venv
+
+# Environment
+.env
+.env.local
+
+# Storage
+storage/
+temp/
+*.pdf
+*.docx
+*.txt
+*.zip
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Testing
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Logs
+*.log
+logs/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Other
+scaffolding/
+IMPLEMENTATION_NOTES.md
+IMPLEMENTATION_SUMMARY.md
+SECURITY_CHECKLIST.md
+TESTING.md
+TESTING_SUMMARY.md
