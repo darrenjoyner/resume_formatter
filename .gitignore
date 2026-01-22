@@ -72,3 +72,9 @@ app/example_resumes/
 .DS_Store
 Thumbs.db
 
+# Installer files
+*.dmg
+*.pkg
+*.msi
+*.exe
+

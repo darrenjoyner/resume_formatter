@@ -1,6 +1,7 @@
 """Template manager for storing, retrieving, and managing templates"""
 
 import json
+import re
 from pathlib import Path
 from typing import List, Optional, Dict
 import uuid
@@ -133,6 +134,34 @@ class TemplateManager:
         
         return True
     
+    def _get_unique_template_name(self, desired_name: str) -> str:
+        """Get a unique template name by appending a number if the name already exists"""
+        all_templates = self.list_templates()
+        existing_names = {t.get("name", "").lower() for t in all_templates}
+        
+        desired_name_lower = desired_name.lower()
+        
+        # If name doesn't exist, return as-is
+        if desired_name_lower not in existing_names:
+            return desired_name
+        
+        # Find the highest number already used
+        base_name = desired_name
+        counter = 1
+        
+        # Check if name already has a number pattern like "Name (1)"
+        match = re.match(r'^(.+?)\s*\((\d+)\)$', desired_name)
+        if match:
+            base_name = match.group(1).strip()
+            counter = int(match.group(2))
+        
+        # Find next available number
+        while True:
+            test_name = f"{base_name} ({counter})"
+            if test_name.lower() not in existing_names:
+                return test_name
+            counter += 1
+    
     def save_template(
         self, 
         template: TemplateConfig, 
@@ -159,6 +188,10 @@ class TemplateManager:
         if template_path.exists():
             with open(template_path, 'r') as f:
                 existing_data = json.load(f)
+        
+        # Ensure unique template name (only for new templates, not updates)
+        if not template_path.exists() and template.name:
+            template.name = self._get_unique_template_name(template.name)
         
         # Prepare template data
         template_data = template.model_dump()

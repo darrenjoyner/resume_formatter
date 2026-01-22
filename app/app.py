@@ -18,8 +18,13 @@ from PyQt6.QtWidgets import (
     QMenuBar, QMenu, QDialog, QGridLayout, QLineEdit, QInputDialog,
     QSizePolicy, QScrollArea, QCheckBox
 )
-from PyQt6.QtCore import Qt, QThread, pyqtSignal, QEvent, QTimer
-from PyQt6.QtGui import QFont, QCloseEvent
+from PyQt6.QtCore import Qt, QThread, pyqtSignal, QEvent, QTimer, QUrl
+from PyQt6.QtGui import QFont, QCloseEvent, QPixmap
+try:
+    from PyQt6.QtWebEngineWidgets import QWebEngineView
+    WEBENGINE_AVAILABLE = True
+except ImportError:
+    WEBENGINE_AVAILABLE = False
 
 from api_client import APIClient
 
@@ -83,12 +88,12 @@ class ResumeFormatterApp(QMainWindow):
             backend_dir = current_dir.parent / "api"
             
             if not backend_dir.exists():
-                    error_msg = "⚠ Backend directory not found. Please ensure backend is available."
-                    self.log_status(error_msg)
-                    if hasattr(self, 'status_label'):
-                        self.status_label.setText(error_msg)
-                        self.status_label.setStyleSheet("color: red; font-weight: bold;")
-                    return
+                error_msg = "⚠ Backend directory not found. Please ensure backend is available."
+                self.log_status(error_msg)
+                if hasattr(self, 'status_label'):
+                    self.status_label.setText(error_msg)
+                    self.status_label.setStyleSheet("color: red; font-weight: bold;")
+                return
             
             # Check if backend is already running
             health_check_result = self.api_client.health_check()
@@ -380,11 +385,36 @@ class ResumeFormatterApp(QMainWindow):
         # Template Preview (Right Column, below Template Options)
         template_preview_group = QGroupBox("Template Preview")
         template_preview_layout = QVBoxLayout()
-        self.template_preview_label = QLabel("No template to preview")
-        self.template_preview_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.template_preview_label.setMinimumHeight(100)  # Reduced for mobile responsiveness
-        self.template_preview_label.setStyleSheet("border: 1px solid #d1d5db; background-color: white; color: #9ca3af;")
-        template_preview_layout.addWidget(self.template_preview_label)
+        
+        # Use a stacked widget to switch between text and visual preview
+        self.template_preview_stack = QWidget()
+        preview_stack_layout = QVBoxLayout()
+        preview_stack_layout.setContentsMargins(0, 0, 0, 0)
+        
+        # Visual preview (for PDF, converted DOCX)
+        if WEBENGINE_AVAILABLE:
+            self.template_preview_web = QWebEngineView()
+            self.template_preview_web.setMinimumHeight(200)
+            self.template_preview_web.setMaximumHeight(400)
+            self.template_preview_web.setStyleSheet("border: 1px solid #d1d5db;")
+            preview_stack_layout.addWidget(self.template_preview_web)
+        
+        # Text preview (fallback for TXT, or when WebEngine not available)
+        self.template_preview_text = QTextEdit()
+        self.template_preview_text.setReadOnly(True)
+        self.template_preview_text.setMinimumHeight(200)
+        self.template_preview_text.setMaximumHeight(400)
+        self.template_preview_text.setStyleSheet("border: 1px solid #d1d5db; background-color: white; color: #333; font-family: 'Times New Roman', serif; font-size: 11pt; padding: 10px;")
+        self.template_preview_text.setPlaceholderText("No template to preview")
+        preview_stack_layout.addWidget(self.template_preview_text)
+        
+        # Show text preview by default
+        if WEBENGINE_AVAILABLE and hasattr(self, 'template_preview_web'):
+            self.template_preview_web.hide()
+        self.template_preview_text.show()
+        
+        self.template_preview_stack.setLayout(preview_stack_layout)
+        template_preview_layout.addWidget(self.template_preview_stack)
         template_preview_group.setLayout(template_preview_layout)
         right_column.addWidget(template_preview_group)
         
@@ -900,7 +930,13 @@ class ResumeFormatterApp(QMainWindow):
             text=file_path.stem
         )
         
-        template_name = name if ok and name.strip() else None
+        # If user cancelled the dialog, cancel the upload
+        if not ok:
+            self.log_status("Template upload cancelled")
+            return
+        
+        # Use provided name or file stem, but not None
+        template_name = name.strip() if name and name.strip() else file_path.stem
         
         try:
             self.log_status(f"Uploading template: {file_path.name}...")
@@ -1130,7 +1166,8 @@ class ResumeFormatterApp(QMainWindow):
                 self.current_template_id = None
                 self.current_template_name = None
                 self.template_display.clear()
-                self.template_preview_label.setText("No template to preview")
+                self.template_preview_text.setPlainText("")
+                self.template_preview_text.setPlaceholderText("No template to preview")
                 self.lock_template_checkbox.setChecked(False)
                 self.lock_template_checkbox.setEnabled(False)
                 
@@ -1144,7 +1181,7 @@ class ResumeFormatterApp(QMainWindow):
                 QMessageBox.critical(self, "Error", f"Failed to delete template:\n{error_msg}")
     
     def update_template_preview(self):
-        """Update the template preview display - shows last used, selected, or uploaded template"""
+        """Update the template preview display - shows the actual template file content"""
         if not self.current_template_id:
             # Try to load active template from API
             try:
@@ -1159,22 +1196,649 @@ class ResumeFormatterApp(QMainWindow):
                 pass
         
         if not self.current_template_id:
-            self.template_preview_label.setText("No template to preview")
+            self.template_preview_text.setPlainText("")
+            self.template_preview_text.setPlaceholderText("No template to preview")
             return
         
-        # Display template info
+        # Find template in list
         template = next((t for t in self.templates if t.get("template_id") == self.current_template_id), None)
-        if template:
-            preview_text = f"📄 {self.current_template_name}\n"
+        if not template:
+            self.template_preview_text.setPlainText("")
+            self.template_preview_text.setPlaceholderText("Template not found")
+            return
+        
+        # Check if template has an original file to preview
+        original_filename = template.get("original_filename")
+        if not original_filename:
+            # No original file - show template metadata
+            preview_text = f"📄 {self.current_template_name}\n\n"
             preview_text += f"Type: {template.get('original_file_type', 'N/A')}\n"
             created_date = template.get('created_at', '')
             if created_date:
                 preview_text += f"Created: {created_date[:10]}"
             else:
                 preview_text += "Created: N/A"
-            self.template_preview_label.setText(preview_text)
-        else:
-            self.template_preview_label.setText(f"Template: {self.current_template_name or self.current_template_id}")
+            preview_text += "\n\n(No original file available for preview)"
+            self.template_preview_text.setPlainText(preview_text)
+            return
+        
+        # Download and display the original template file
+        try:
+            self.template_preview_text.setPlainText("Loading template preview...")
+            
+            # Download template original file to temp location
+            with tempfile.NamedTemporaryFile(delete=False, suffix=Path(original_filename).suffix) as tmp_file:
+                temp_file_path = Path(tmp_file.name)
+            
+            success = self.api_client.download_template_original(self.current_template_id, temp_file_path)
+            
+            if not success:
+                self.template_preview_text.setPlainText(f"Could not load template preview\n\nTemplate: {self.current_template_name}")
+                return
+            
+            # Display based on file type - show visual preview when possible
+            file_ext = Path(original_filename).suffix.lower()
+            
+            # Show text preview by default
+            if WEBENGINE_AVAILABLE and hasattr(self, 'template_preview_web'):
+                self.template_preview_web.hide()
+            self.template_preview_text.show()
+            
+            if file_ext == '.pdf':
+                # For PDF files, display visually
+                if WEBENGINE_AVAILABLE and hasattr(self, 'template_preview_web'):
+                    try:
+                        self.template_preview_text.hide()
+                        self.template_preview_web.show()
+                        file_url = QUrl.fromLocalFile(str(temp_file_path.absolute()))
+                        self.template_preview_web.setUrl(file_url)
+                        # Keep temp file for preview (will be cleaned up on next preview)
+                        return
+                    except Exception as e:
+                        # Fallback to text extraction
+                        if hasattr(self, 'template_preview_web'):
+                            self.template_preview_web.hide()
+                        self.template_preview_text.show()
+                        self._show_pdf_as_text(temp_file_path)
+                else:
+                    self._show_pdf_as_text(temp_file_path)
+            elif file_ext in ['.docx', '.dotx']:
+                # For DOCX/DOTX, convert to PDF first for pixel-perfect visual preview
+                # PDF preserves exact visual appearance including logos, images, and formatting
+                self.log_status("Converting template to PDF for visual preview...")
+                pdf_path = None
+                try:
+                    pdf_path = self._convert_docx_to_pdf_for_preview(temp_file_path, file_ext)
+                except Exception as e:
+                    error_msg = str(e)
+                    error_type = type(e).__name__
+                    # Show detailed error in status
+                    full_error = f"⚠ PDF conversion failed ({error_type}): {error_msg[:250]}"
+                    self.log_status(full_error)
+                    # Also log to console for debugging
+                    import logging
+                    logging.error(f"PDF conversion error: {error_type} - {error_msg}")
+                    pdf_path = None
+                
+                if pdf_path and WEBENGINE_AVAILABLE and hasattr(self, 'template_preview_web'):
+                    try:
+                        self.log_status("✓ PDF conversion successful, displaying visual preview...")
+                        self.template_preview_text.hide()
+                        self.template_preview_web.show()
+                        file_url = QUrl.fromLocalFile(str(pdf_path.absolute()))
+                        self.template_preview_web.setUrl(file_url)
+                        # Clean up original temp file, keep PDF for preview
+                        if temp_file_path.exists():
+                            temp_file_path.unlink()
+                        return
+                    except Exception as e:
+                        # If PDF display fails, try HTML conversion as fallback
+                        self.log_status(f"⚠ PDF display failed: {str(e)}, trying HTML conversion...")
+                        pass
+                elif not pdf_path:
+                    self.log_status("⚠ PDF conversion failed, trying HTML conversion...")
+                elif not WEBENGINE_AVAILABLE:
+                    self.log_status("⚠ WebEngine not available (PyQt6-WebEngine import failed), using text preview...")
+                    # Log why WebEngine is not available for debugging
+                    import logging
+                    try:
+                        from PyQt6.QtWebEngineWidgets import QWebEngineView
+                        logging.warning("WebEngine import works in runtime check but WEBENGINE_AVAILABLE is False")
+                    except ImportError as ie:
+                        logging.warning(f"WebEngine import failed at runtime: {ie}")
+                elif not hasattr(self, 'template_preview_web'):
+                    self.log_status("⚠ template_preview_web widget not available, using text preview...")
+                
+                # Fallback: Try HTML conversion (may not preserve exact appearance)
+                html_path = self._convert_docx_to_html_for_preview(temp_file_path, file_ext)
+                if html_path and WEBENGINE_AVAILABLE and hasattr(self, 'template_preview_web'):
+                    try:
+                        self.template_preview_text.hide()
+                        self.template_preview_web.show()
+                        file_url = QUrl.fromLocalFile(str(html_path.absolute()))
+                        self.template_preview_web.setUrl(file_url)
+                        # Clean up original temp file, keep HTML for preview
+                        if temp_file_path.exists():
+                            temp_file_path.unlink()
+                        return
+                    except Exception as e:
+                        # Final fallback to text extraction
+                        if hasattr(self, 'template_preview_web'):
+                            self.template_preview_web.hide()
+                        self.template_preview_text.show()
+                        if html_path and html_path.exists():
+                            html_path.unlink()
+                        if pdf_path and pdf_path.exists():
+                            pdf_path.unlink()
+                        self._show_docx_as_text(temp_file_path, file_ext)
+                else:
+                    # Final fallback to text extraction
+                    if hasattr(self, 'template_preview_web'):
+                        self.template_preview_web.hide()
+                    self.template_preview_text.show()
+                    if pdf_path and pdf_path.exists():
+                        pdf_path.unlink()
+                    self._show_docx_as_text(temp_file_path, file_ext)
+            elif file_ext == '.txt':
+                # For TXT files, show the content
+                try:
+                    with open(temp_file_path, 'r', encoding='utf-8', errors='ignore') as f:
+                        content = f.read()
+                    
+                    if not content.strip():
+                        self.template_preview_text.setPlainText("Template file is empty")
+                        return
+                    
+                    # Limit preview to first 10000 characters for better preview
+                    if len(content) > 10000:
+                        content = content[:10000] + f"\n\n... ({len(content) - 10000} more characters)"
+                    self.template_preview_text.setPlainText(content)
+                except UnicodeDecodeError:
+                    # Try different encodings
+                    for encoding in ['latin-1', 'cp1252', 'iso-8859-1']:
+                        try:
+                            with open(temp_file_path, 'r', encoding=encoding, errors='ignore') as f:
+                                content = f.read()
+                            if len(content) > 10000:
+                                content = content[:10000] + f"\n\n... ({len(content) - 10000} more characters)"
+                            self.template_preview_text.setPlainText(content)
+                            return
+                        except:
+                            continue
+                    self.template_preview_text.setPlainText("Could not decode template file (encoding issue)")
+                except Exception as e:
+                    self.template_preview_text.setPlainText(f"Error reading template file: {str(e)}")
+            
+            elif file_ext == '.doc':
+                # For old DOC format, try to extract text (limited support)
+                try:
+                    # Try using python-docx (might work for some .doc files)
+                    from docx import Document
+                    try:
+                        doc = Document(temp_file_path)
+                        content_parts = []
+                        for para in doc.paragraphs[:100]:
+                            if para.text.strip():
+                                content_parts.append(para.text)
+                        if content_parts:
+                            preview_content = "\n\n".join(content_parts)
+                            if len(preview_content) > 15000:
+                                preview_content = preview_content[:15000] + f"\n\n... ({len(preview_content) - 15000} more characters)"
+                            self.template_preview_text.setPlainText(preview_content)
+                        else:
+                            self.template_preview_text.setPlainText("DOC file format (old Word format) - limited preview support\n\nTemplate: " + self.current_template_name)
+                    except:
+                        self.template_preview_text.setPlainText("DOC file format (old Word format) - preview not available\n\nPlease convert to DOCX for better support\n\nTemplate: " + self.current_template_name)
+                except ImportError:
+                    self.template_preview_text.setPlainText("DOC preview requires python-docx library\n\nTemplate: " + self.current_template_name)
+                except Exception as e:
+                    self.template_preview_text.setPlainText(f"Error reading DOC file: {str(e)}\n\nTemplate: " + self.current_template_name)
+            
+            elif file_ext == '.pdf':
+                # For PDF files, extract text from multiple pages
+                try:
+                    import PyPDF2
+                    with open(temp_file_path, 'rb') as f:
+                        pdf_reader = PyPDF2.PdfReader(f)
+                        
+                        if len(pdf_reader.pages) == 0:
+                            self.template_preview_text.setPlainText("PDF file is empty")
+                            return
+                        
+                        content_parts = []
+                        # Extract text from first 3 pages for better preview
+                        pages_to_extract = min(3, len(pdf_reader.pages))
+                        
+                        for page_num in range(pages_to_extract):
+                            page = pdf_reader.pages[page_num]
+                            page_text = page.extract_text()
+                            if page_text.strip():
+                                content_parts.append(page_text)
+                        
+                        if content_parts:
+                            content = "\n\n--- Page Break ---\n\n".join(content_parts)
+                            # Limit to first 10000 characters
+                            if len(content) > 10000:
+                                content = content[:10000] + f"\n\n... ({len(content) - 10000} more characters)"
+                            if len(pdf_reader.pages) > pages_to_extract:
+                                content += f"\n\n... ({len(pdf_reader.pages) - pages_to_extract} more pages)"
+                            self.template_preview_text.setPlainText(content)
+                        else:
+                            # Try alternative PDF extraction
+                            try:
+                                import pdfplumber
+                                with pdfplumber.open(temp_file_path) as pdf:
+                                    text_parts = []
+                                    for page in pdf.pages[:3]:
+                                        page_text = page.extract_text()
+                                        if page_text:
+                                            text_parts.append(page_text)
+                                    if text_parts:
+                                        content = "\n\n--- Page Break ---\n\n".join(text_parts)
+                                        if len(content) > 10000:
+                                            content = content[:10000] + f"\n\n... ({len(content) - 10000} more characters)"
+                                        self.template_preview_text.setPlainText(content)
+                                    else:
+                                        self.template_preview_text.setPlainText("PDF appears to be image-based or scanned\n\nTemplate: " + self.current_template_name)
+                            except ImportError:
+                                self.template_preview_text.setPlainText("PDF appears to be image-based or empty\n\nTemplate: " + self.current_template_name)
+                            except Exception:
+                                self.template_preview_text.setPlainText("PDF appears to be image-based or empty\n\nTemplate: " + self.current_template_name)
+                except ImportError:
+                    self.template_preview_text.setPlainText("PDF preview requires PyPDF2 library\n\nTemplate: " + self.current_template_name)
+                except Exception as e:
+                    self.template_preview_text.setPlainText(f"Error reading PDF file: {str(e)}\n\nTemplate: " + self.current_template_name)
+            
+            elif file_ext == '.json':
+                # For JSON files, show formatted JSON
+                try:
+                    import json
+                    with open(temp_file_path, 'r', encoding='utf-8') as f:
+                        json_data = json.load(f)
+                    formatted_json = json.dumps(json_data, indent=2)
+                    # Limit to first 8000 characters
+                    if len(formatted_json) > 8000:
+                        formatted_json = formatted_json[:8000] + f"\n\n... ({len(formatted_json) - 8000} more characters)"
+                    self.template_preview_text.setPlainText(formatted_json)
+                except json.JSONDecodeError as e:
+                    self.template_preview_text.setPlainText(f"Invalid JSON file: {str(e)}")
+                except Exception as e:
+                    self.template_preview_text.setPlainText(f"Error reading JSON file: {str(e)}")
+            
+            else:
+                # For unknown file types, try to read as text
+                try:
+                    with open(temp_file_path, 'r', encoding='utf-8', errors='ignore') as f:
+                        content = f.read(10000)  # Read first 10000 bytes
+                    if content.strip():
+                        self.template_preview_text.setPlainText(f"File: {original_filename}\n\n{content}")
+                    else:
+                        self.template_preview_text.setPlainText(f"📄 {self.current_template_name}\n\nFile: {original_filename}\n\nPreview not available for this file type")
+                except:
+                    # If can't read as text, show metadata
+                    file_size = temp_file_path.stat().st_size
+                    file_size_kb = file_size / 1024
+                    self.template_preview_text.setPlainText(f"📄 {self.current_template_name}\n\nFile: {original_filename}\nSize: {file_size_kb:.1f} KB\nType: {file_ext}\n\nPreview not available for this file type")
+            
+            # Clean up temp file
+            if temp_file_path.exists():
+                temp_file_path.unlink()
+                
+        except Exception as e:
+            error_msg = str(e)
+            if WEBENGINE_AVAILABLE and hasattr(self, 'template_preview_web'):
+                self.template_preview_web.hide()
+            self.template_preview_text.show()
+            self.template_preview_text.setPlainText(f"Error loading template preview: {error_msg}\n\nTemplate: {self.current_template_name}")
+            self.log_status(f"⚠ Could not load template preview: {error_msg}")
+    
+    def _convert_docx_to_html_for_preview(self, docx_path: Path, file_ext: str) -> Optional[Path]:
+        """Convert DOCX/DOTX to HTML for visual preview (preserves images/logos and styling)"""
+        try:
+            # Try using mammoth to convert DOCX to HTML (preserves images)
+            try:
+                import mammoth
+                import zipfile
+                import shutil
+                import base64
+                from pathlib import Path
+                
+                # Convert DOTX to DOCX first if needed
+                preview_file_path = docx_path
+                if file_ext == '.dotx':
+                    with tempfile.NamedTemporaryFile(delete=False, suffix='.docx') as tmp_docx:
+                        tmp_docx_path = Path(tmp_docx.name)
+                    shutil.copy2(docx_path, tmp_docx_path)
+                    # Modify content type
+                    with zipfile.ZipFile(tmp_docx_path, 'r') as zin:
+                        with zipfile.ZipFile(tmp_docx_path.with_suffix('.tmp.docx'), 'w', zipfile.ZIP_DEFLATED) as zout:
+                            for item in zin.infolist():
+                                data = zin.read(item.filename)
+                                if item.filename == '[Content_Types].xml':
+                                    data = data.replace(
+                                        b'application/vnd.openxmlformats-officedocument.wordprocessingml.template.main+xml',
+                                        b'application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml'
+                                    )
+                                zout.writestr(item, data)
+                    tmp_docx_path.with_suffix('.tmp.docx').replace(tmp_docx_path)
+                    preview_file_path = tmp_docx_path
+                
+                # Convert DOCX to HTML with images embedded as base64
+                def convert_image(image):
+                    """Convert images to base64 for embedding in HTML"""
+                    with image.open() as image_bytes:
+                        image_data = image_bytes.read()
+                        image_base64 = base64.b64encode(image_data).decode('utf-8')
+                        return {"src": f"data:{image.content_type};base64,{image_base64}"}
+                
+                # Use mammoth's image converter to embed images
+                with open(preview_file_path, "rb") as docx_file:
+                    result = mammoth.convert_to_html(
+                        docx_file,
+                        convert_image=mammoth.images.img_element(convert_image)
+                    )
+                    html_content = result.value
+                    messages = result.messages
+                
+                # Extract document properties for better styling
+                try:
+                    from docx import Document
+                    doc = Document(preview_file_path)
+                    # Get default font if available
+                    default_font = None
+                    if doc.styles and 'Normal' in doc.styles:
+                        normal_style = doc.styles['Normal']
+                        if normal_style.font and normal_style.font.name:
+                            default_font = normal_style.font.name
+                except:
+                    default_font = None
+                
+                # Create HTML file with proper styling to match document appearance exactly
+                # Use more comprehensive CSS to preserve layout
+                font_family = default_font or "'Times New Roman', 'Calibri', 'Arial', serif"
+                full_html = f"""<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <style>
+        * {{
+            box-sizing: border-box;
+        }}
+        body {{
+            font-family: {font_family};
+            font-size: 11pt;
+            line-height: 1.5;
+            max-width: 8.5in;
+            min-width: 8.5in;
+            margin: 0 auto;
+            padding: 0.5in;
+            background: white;
+            color: #000;
+        }}
+        img {{
+            max-width: 100%;
+            height: auto;
+            display: inline-block;
+            vertical-align: middle;
+        }}
+        p {{
+            margin: 6pt 0;
+            text-align: left;
+        }}
+        p[style*="text-align:center"] {{
+            text-align: center;
+        }}
+        p[style*="text-align:right"] {{
+            text-align: right;
+        }}
+        table {{
+            border-collapse: collapse;
+            width: 100%;
+            margin: 10px 0;
+        }}
+        td, th {{
+            border: 1px solid #ddd;
+            padding: 8px;
+            vertical-align: top;
+        }}
+        /* Preserve inline styles from mammoth */
+        [style] {{
+            /* Let inline styles take precedence */
+        }}
+        /* Ensure images maintain their position */
+        img[style*="float:right"] {{
+            float: right;
+            margin-left: 10px;
+        }}
+        img[style*="float:left"] {{
+            float: left;
+            margin-right: 10px;
+        }}
+        /* Preserve text formatting */
+        strong, b {{
+            font-weight: bold;
+        }}
+        em, i {{
+            font-style: italic;
+        }}
+        u {{
+            text-decoration: underline;
+        }}
+        /* Preserve heading styles */
+        h1, h2, h3, h4, h5, h6 {{
+            font-weight: bold;
+            margin: 12pt 0 6pt 0;
+        }}
+    </style>
+</head>
+<body>
+{html_content}
+</body>
+</html>"""
+                
+                with tempfile.NamedTemporaryFile(mode='w', delete=False, suffix='.html', encoding='utf-8') as tmp_html:
+                    tmp_html.write(full_html)
+                    html_path = Path(tmp_html.name)
+                
+                # Clean up converted DOCX if we created it
+                if file_ext == '.dotx' and preview_file_path != docx_path and preview_file_path.exists():
+                    preview_file_path.unlink()
+                
+                return html_path if html_path.exists() else None
+            except ImportError:
+                # mammoth not available
+                return None
+        except Exception as e:
+            import logging
+            logging.error(f"Error converting DOCX to HTML: {e}")
+            return None
+    
+    def _convert_docx_to_pdf_for_preview(self, docx_path: Path, file_ext: str) -> Optional[Path]:
+        """Convert DOCX/DOTX to PDF for pixel-perfect visual preview (preserves exact appearance)"""
+        try:
+            import zipfile
+            import shutil
+            import subprocess
+            import os
+            
+            with tempfile.NamedTemporaryFile(delete=False, suffix='.pdf') as tmp_pdf:
+                pdf_path = Path(tmp_pdf.name)
+            
+            # Convert DOTX to DOCX first if needed
+            preview_file_path = docx_path
+            if file_ext == '.dotx':
+                with tempfile.NamedTemporaryFile(delete=False, suffix='.docx') as tmp_docx:
+                    tmp_docx_path = Path(tmp_docx.name)
+                shutil.copy2(docx_path, tmp_docx_path)
+                # Modify content type
+                with zipfile.ZipFile(tmp_docx_path, 'r') as zin:
+                    with zipfile.ZipFile(tmp_docx_path.with_suffix('.tmp.docx'), 'w', zipfile.ZIP_DEFLATED) as zout:
+                        for item in zin.infolist():
+                            data = zin.read(item.filename)
+                            if item.filename == '[Content_Types].xml':
+                                data = data.replace(
+                                    b'application/vnd.openxmlformats-officedocument.wordprocessingml.template.main+xml',
+                                    b'application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml'
+                                )
+                            zout.writestr(item, data)
+                tmp_docx_path.with_suffix('.tmp.docx').replace(tmp_docx_path)
+                preview_file_path = tmp_docx_path
+            
+            # Convert to PDF using LibreOffice directly via subprocess
+            # This preserves exact visual appearance including logos/images
+                
+                # Find LibreOffice executable
+                lo_path = None
+                if os.name == 'posix':  # macOS/Linux
+                    # Check standard macOS location
+                    mac_path = "/Applications/LibreOffice.app/Contents/MacOS/soffice"
+                    if os.path.exists(mac_path):
+                        lo_path = mac_path
+                    else:
+                        # Try to find in PATH
+                        try:
+                            result = subprocess.run(['which', 'soffice'], capture_output=True, text=True)
+                            if result.returncode == 0:
+                                lo_path = result.stdout.strip()
+                        except:
+                            pass
+                else:  # Windows
+                    # Try common Windows locations
+                    win_paths = [
+                        r"C:\Program Files\LibreOffice\program\soffice.exe",
+                        r"C:\Program Files (x86)\LibreOffice\program\soffice.exe",
+                    ]
+                    for path in win_paths:
+                        if os.path.exists(path):
+                            lo_path = path
+                            break
+                
+                if not lo_path:
+                    raise Exception("LibreOffice not found. Please install LibreOffice.")
+                
+                # Convert using LibreOffice directly
+                cmd = [
+                    lo_path,
+                    '--headless',
+                    '--convert-to', 'pdf',
+                    '--outdir', str(pdf_path.parent),
+                    str(preview_file_path)
+                ]
+                
+                result = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    timeout=30
+                )
+                
+                if result.returncode != 0:
+                    error_msg = result.stderr or result.stdout or "Unknown error"
+                    raise Exception(f"LibreOffice conversion failed (code {result.returncode}): {error_msg[:200]}")
+                
+                # LibreOffice creates PDF with same name in output directory
+                expected_pdf = pdf_path.parent / preview_file_path.with_suffix('.pdf').name
+                
+                # Check if PDF was created (LibreOffice uses the input filename)
+                if expected_pdf.exists() and expected_pdf.stat().st_size > 0:
+                    # Move/rename to our desired path
+                    if expected_pdf != pdf_path:
+                        expected_pdf.replace(pdf_path)
+                    # Clean up converted DOCX if we created it
+                    if file_ext == '.dotx' and preview_file_path != docx_path and preview_file_path.exists():
+                        preview_file_path.unlink()
+                    return pdf_path
+                else:
+                    # Check if PDF was created with a different name (LibreOffice sometimes modifies names)
+                    pdf_dir = pdf_path.parent
+                    pdf_files = list(pdf_dir.glob(f"{preview_file_path.stem}*.pdf"))
+                    if pdf_files:
+                        found_pdf = pdf_files[0]
+                        if found_pdf.stat().st_size > 0:
+                            if found_pdf != pdf_path:
+                                found_pdf.replace(pdf_path)
+                            # Clean up converted DOCX if we created it
+                            if file_ext == '.dotx' and preview_file_path != docx_path and preview_file_path.exists():
+                                preview_file_path.unlink()
+                            return pdf_path
+                    
+                    # No PDF found - raise error with details
+                    all_pdfs = list(pdf_dir.glob('*.pdf'))
+                    raise Exception(f"PDF conversion completed but file not found. Expected: {expected_pdf}, Found PDFs: {[str(p) for p in all_pdfs]}")
+        except Exception as e:
+            import logging
+            error_msg = str(e)
+            error_type = type(e).__name__
+            logging.error(f"PDF conversion failed ({error_type}): {error_msg}")
+            # Re-raise so caller can see the error
+            raise
+    
+    def _show_pdf_as_text(self, pdf_path: Path):
+        """Fallback: Show PDF as extracted text"""
+        try:
+            import PyPDF2
+            with open(pdf_path, 'rb') as f:
+                pdf_reader = PyPDF2.PdfReader(f)
+                if len(pdf_reader.pages) > 0:
+                    first_page = pdf_reader.pages[0]
+                    content = first_page.extract_text()
+                    if content.strip():
+                        if len(content) > 3000:
+                            content = content[:3000] + f"\n\n... ({len(content) - 3000} more characters)"
+                        if len(pdf_reader.pages) > 1:
+                            content += f"\n\n... ({len(pdf_reader.pages) - 1} more pages)"
+                        self.template_preview_text.setPlainText(content)
+                    else:
+                        self.template_preview_text.setPlainText("PDF appears to be image-based or empty\n\nTemplate: " + self.current_template_name)
+                else:
+                    self.template_preview_text.setPlainText("PDF file is empty")
+        except Exception as e:
+            self.template_preview_text.setPlainText(f"Error reading PDF: {str(e)}")
+    
+    def _show_docx_as_text(self, docx_path: Path, file_ext: str):
+        """Fallback: Show DOCX/DOTX as extracted text"""
+        try:
+            from docx import Document
+            import zipfile
+            import shutil
+            
+            preview_file_path = docx_path
+            if file_ext == '.dotx':
+                with tempfile.NamedTemporaryFile(delete=False, suffix='.docx') as tmp_docx:
+                    tmp_docx_path = Path(tmp_docx.name)
+                shutil.copy2(docx_path, tmp_docx_path)
+                with zipfile.ZipFile(tmp_docx_path, 'r') as zin:
+                    with zipfile.ZipFile(tmp_docx_path.with_suffix('.tmp.docx'), 'w', zipfile.ZIP_DEFLATED) as zout:
+                        for item in zin.infolist():
+                            data = zin.read(item.filename)
+                            if item.filename == '[Content_Types].xml':
+                                data = data.replace(
+                                    b'application/vnd.openxmlformats-officedocument.wordprocessingml.template.main+xml',
+                                    b'application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml'
+                                )
+                            zout.writestr(item, data)
+                tmp_docx_path.with_suffix('.tmp.docx').replace(tmp_docx_path)
+                preview_file_path = tmp_docx_path
+            
+            doc = Document(preview_file_path)
+            content_parts = []
+            for para in doc.paragraphs[:100]:
+                if para.text.strip():
+                    content_parts.append(para.text)
+            
+            if content_parts:
+                preview_content = "\n\n".join(content_parts)
+                if len(preview_content) > 15000:
+                    preview_content = preview_content[:15000] + f"\n\n... ({len(preview_content) - 15000} more characters)"
+                self.template_preview_text.setPlainText(preview_content)
+            else:
+                self.template_preview_text.setPlainText("Template file appears to be empty or contains only formatting/images")
+            
+            if file_ext == '.dotx' and preview_file_path != docx_path and preview_file_path.exists():
+                preview_file_path.unlink()
+        except Exception as e:
+            self.template_preview_text.setPlainText(f"Error reading DOCX/DOTX: {str(e)}")
     
     def update_lock_checkbox_state(self):
         """Update the lock checkbox state based on the current template's lock status"""
