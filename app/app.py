@@ -16,15 +16,17 @@ from PyQt6.QtWidgets import (
     QPushButton, QLabel, QFileDialog, QTextEdit, QComboBox,
     QProgressBar, QMessageBox, QGroupBox, QListWidget, QListWidgetItem,
     QMenuBar, QMenu, QDialog, QGridLayout, QLineEdit, QInputDialog,
-    QSizePolicy, QScrollArea, QCheckBox
+    QSizePolicy, QScrollArea, QCheckBox, QStackedWidget
 )
 from PyQt6.QtCore import Qt, QThread, pyqtSignal, QEvent, QTimer, QUrl
 from PyQt6.QtGui import QFont, QCloseEvent, QPixmap
 try:
     from PyQt6.QtWebEngineWidgets import QWebEngineView
+    from PyQt6.QtWebEngineCore import QWebEngineSettings
     WEBENGINE_AVAILABLE = True
 except ImportError:
     WEBENGINE_AVAILABLE = False
+    QWebEngineSettings = None
 
 from api_client import APIClient
 
@@ -60,6 +62,7 @@ class ResumeFormatterApp(QMainWindow):
         super().__init__()
         self.api_client = APIClient()
         self.selected_files: List[Path] = []
+        self.current_preview_file_index: Optional[int] = None  # Index of file to preview in multiple mode
         self.current_job_id: Optional[str] = None
         self.upload_worker: Optional[UploadWorker] = None
         self.templates: List[Dict[str, Any]] = []
@@ -316,23 +319,59 @@ class ResumeFormatterApp(QMainWindow):
         self.file_list = QListWidget()
         self.file_list.setMinimumHeight(50)
         # Removed setMaximumHeight to allow window resizing
+        # Make file list items clickable to preview selected file
+        self.file_list.itemSelectionChanged.connect(self.on_file_list_selection_changed)
         file_layout.addWidget(self.file_list)
         
         file_group.setLayout(file_layout)
+        # Set size policy to match Template Options - use Fixed vertical to ensure same height
+        file_group.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        # Set fixed height to match Template Options (calculated: Upload ~40 + mgmt buttons ~40 + display ~50 + Delete ~40 + margins/spacing ~30 = ~200)
+        file_group.setFixedHeight(200)
         left_column.addWidget(file_group)
         
-        # Output Format (Left Column, below File Selection)
-        format_group = QGroupBox("Output Format")
-        format_layout = QHBoxLayout()
-        self.format_combo = QComboBox()
-        self.format_combo.addItems(["PDF", "DOCX", "TXT"])
-        self.format_combo.setCurrentText("PDF")
-        self.format_combo.currentTextChanged.connect(self.on_format_changed)
-        format_layout.addWidget(QLabel("Format:"))
-        format_layout.addWidget(self.format_combo)
-        format_layout.addStretch()
-        format_group.setLayout(format_layout)
-        left_column.addWidget(format_group)
+        # Resume Selected (Left Column, below File Selection) - Visual preview like template preview
+        resume_selected_group = QGroupBox("Resume Selected")
+        resume_selected_layout = QVBoxLayout()
+        
+        # Use a QStackedWidget to switch between visual and text preview
+        self.resume_preview_stack = QStackedWidget()
+        
+        # Text preview (fallback for TXT, or when WebEngine not available) - Index 0
+        self.resume_preview_text = QTextEdit()
+        self.resume_preview_text.setReadOnly(True)
+        self.resume_preview_text.setMinimumHeight(200)
+        self.resume_preview_text.setMaximumHeight(400)
+        self.resume_preview_text.setStyleSheet("border: 1px solid #d1d5db; background-color: white; color: #333; font-family: 'Times New Roman', serif; font-size: 11pt; padding: 10px;")
+        self.resume_preview_text.setPlaceholderText("No resume selected")
+        self.resume_preview_stack.addWidget(self.resume_preview_text)
+        
+        # Visual preview (for PDF, converted DOCX) - Index 1
+        if WEBENGINE_AVAILABLE:
+            self.resume_preview_web = QWebEngineView()
+            self.resume_preview_web.setMinimumHeight(200)
+            self.resume_preview_web.setMaximumHeight(400)
+            self.resume_preview_web.setStyleSheet("border: 1px solid #d1d5db;")
+            # Enable PDF viewing in WebEngine
+            if QWebEngineSettings is not None:
+                try:
+                    settings = self.resume_preview_web.settings()
+                    settings.setAttribute(QWebEngineSettings.WebAttribute.PluginsEnabled, True)
+                    # PDF viewer is enabled by default in WebEngine, but ensure plugins are enabled
+                except Exception as e:
+                    self.log_status(f"Note: Could not set WebEngine settings: {e}")
+            self.resume_preview_stack.addWidget(self.resume_preview_web)
+        else:
+            self.resume_preview_web = None
+        
+        # Show text preview by default (index 0)
+        self.resume_preview_stack.setCurrentIndex(0)
+        
+        # Ensure the stack widget is visible
+        self.resume_preview_stack.setVisible(True)
+        resume_selected_layout.addWidget(self.resume_preview_stack)
+        resume_selected_group.setLayout(resume_selected_layout)
+        left_column.addWidget(resume_selected_group)
         
         # RIGHT COLUMN
         right_column = QVBoxLayout()
@@ -346,16 +385,13 @@ class ResumeFormatterApp(QMainWindow):
         upload_template_btn.clicked.connect(self.upload_template)
         template_options_layout.addWidget(upload_template_btn)
         
-        # Management buttons row: Select, List, Download, and Lock checkbox
+        # Management buttons row: Select, Download, and Lock checkbox
         mgmt_button_layout = QHBoxLayout()
         select_template_btn = QPushButton("Select")
         select_template_btn.clicked.connect(self.select_template)
-        list_template_btn = QPushButton("List")
-        list_template_btn.clicked.connect(self.list_templates)
         download_template_btn = QPushButton("Download")
         download_template_btn.clicked.connect(self.download_template)
         mgmt_button_layout.addWidget(select_template_btn)
-        mgmt_button_layout.addWidget(list_template_btn)
         mgmt_button_layout.addWidget(download_template_btn)
         
         # Lock checkbox to the right of Download button
@@ -380,40 +416,47 @@ class ResumeFormatterApp(QMainWindow):
         template_options_layout.addWidget(delete_template_btn)
         
         template_options_group.setLayout(template_options_layout)
+        # Set size policy to match File Selection - use Fixed vertical to ensure same height
+        template_options_group.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        # Set fixed height to match File Selection exactly
+        template_options_group.setFixedHeight(200)
         right_column.addWidget(template_options_group)
         
         # Template Preview (Right Column, below Template Options)
         template_preview_group = QGroupBox("Template Preview")
         template_preview_layout = QVBoxLayout()
         
-        # Use a stacked widget to switch between text and visual preview
-        self.template_preview_stack = QWidget()
-        preview_stack_layout = QVBoxLayout()
-        preview_stack_layout.setContentsMargins(0, 0, 0, 0)
+        # Use a QStackedWidget to switch between text and visual preview
+        self.template_preview_stack = QStackedWidget()
         
-        # Visual preview (for PDF, converted DOCX)
-        if WEBENGINE_AVAILABLE:
-            self.template_preview_web = QWebEngineView()
-            self.template_preview_web.setMinimumHeight(200)
-            self.template_preview_web.setMaximumHeight(400)
-            self.template_preview_web.setStyleSheet("border: 1px solid #d1d5db;")
-            preview_stack_layout.addWidget(self.template_preview_web)
-        
-        # Text preview (fallback for TXT, or when WebEngine not available)
+        # Text preview (fallback for TXT, or when WebEngine not available) - Index 0
         self.template_preview_text = QTextEdit()
         self.template_preview_text.setReadOnly(True)
         self.template_preview_text.setMinimumHeight(200)
         self.template_preview_text.setMaximumHeight(400)
         self.template_preview_text.setStyleSheet("border: 1px solid #d1d5db; background-color: white; color: #333; font-family: 'Times New Roman', serif; font-size: 11pt; padding: 10px;")
         self.template_preview_text.setPlaceholderText("No template to preview")
-        preview_stack_layout.addWidget(self.template_preview_text)
+        self.template_preview_stack.addWidget(self.template_preview_text)
         
-        # Show text preview by default
-        if WEBENGINE_AVAILABLE and hasattr(self, 'template_preview_web'):
-            self.template_preview_web.hide()
-        self.template_preview_text.show()
+        # Visual preview (for PDF, converted DOCX) - Index 1
+        if WEBENGINE_AVAILABLE:
+            self.template_preview_web = QWebEngineView()
+            self.template_preview_web.setMinimumHeight(200)
+            self.template_preview_web.setMaximumHeight(400)
+            self.template_preview_web.setStyleSheet("border: 1px solid #d1d5db;")
+            # Enable PDF viewing in WebEngine
+            if QWebEngineSettings is not None:
+                try:
+                    settings = self.template_preview_web.settings()
+                    settings.setAttribute(QWebEngineSettings.WebAttribute.PluginsEnabled, True)
+                except Exception as e:
+                    self.log_status(f"Note: Could not set WebEngine settings: {e}")
+            self.template_preview_stack.addWidget(self.template_preview_web)
+        else:
+            self.template_preview_web = None
         
-        self.template_preview_stack.setLayout(preview_stack_layout)
+        # Show text preview by default (index 0)
+        self.template_preview_stack.setCurrentIndex(0)
         template_preview_layout.addWidget(self.template_preview_stack)
         template_preview_group.setLayout(template_preview_layout)
         right_column.addWidget(template_preview_group)
@@ -423,21 +466,20 @@ class ResumeFormatterApp(QMainWindow):
         middle_row.addLayout(right_column, 1)
         main_layout.addLayout(middle_row)
         
-        # Conditional row for Single mode (Resume Selected + Output Preview)
-        self.single_mode_row = QHBoxLayout()
+        # Output Format (Full Width, above Output Preview)
+        format_group = QGroupBox("Output Format")
+        format_layout = QHBoxLayout()
+        self.format_combo = QComboBox()
+        self.format_combo.addItems(["PDF", "DOCX", "TXT"])
+        self.format_combo.setCurrentText("PDF")
+        self.format_combo.currentTextChanged.connect(self.on_format_changed)
+        format_layout.addWidget(QLabel("Format:"))
+        format_layout.addWidget(self.format_combo)
+        format_layout.addStretch()
+        format_group.setLayout(format_layout)
+        main_layout.addWidget(format_group)
         
-        # Resume Selected (Left, Single mode only)
-        resume_selected_group = QGroupBox("Resume Selected")
-        resume_selected_layout = QVBoxLayout()
-        self.resume_selected_label = QLabel("No resume selected")
-        self.resume_selected_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.resume_selected_label.setMinimumHeight(100)  # Reduced for mobile responsiveness
-        self.resume_selected_label.setStyleSheet("border: 1px solid #d1d5db; background-color: white; color: #9ca3af; padding: 8px;")
-        resume_selected_layout.addWidget(self.resume_selected_label)
-        resume_selected_group.setLayout(resume_selected_layout)
-        self.single_mode_row.addWidget(resume_selected_group, 1)
-        
-        # Output Preview (Right, Single mode only)
+        # Output Preview (Full Width, above Upload and Process)
         output_preview_group = QGroupBox("Output Preview")
         output_preview_layout = QVBoxLayout()
         self.output_preview_label = QLabel("Select a resume to preview")
@@ -446,10 +488,7 @@ class ResumeFormatterApp(QMainWindow):
         self.output_preview_label.setStyleSheet("border: 1px solid #d1d5db; background-color: white; color: #9ca3af;")
         output_preview_layout.addWidget(self.output_preview_label)
         output_preview_group.setLayout(output_preview_layout)
-        self.single_mode_row.addWidget(output_preview_group, 1)
-        
-        # Add conditional row to main layout (initially visible for Single mode)
-        main_layout.addLayout(self.single_mode_row)
+        main_layout.addWidget(output_preview_group)
         
         # Upload and Process Button (Full Width)
         upload_layout = QHBoxLayout()
@@ -583,12 +622,6 @@ class ResumeFormatterApp(QMainWindow):
         mode = self.mode_combo.currentText()
         self.single_mode = (mode == "Single")
         
-        # Show/hide single mode sections
-        for i in range(self.single_mode_row.count()):
-            widget = self.single_mode_row.itemAt(i).widget()
-            if widget:
-                widget.setVisible(self.single_mode)
-        
         # Update file selection behavior
         if self.single_mode and self.selected_files:
             # In single mode, only allow one file
@@ -652,42 +685,240 @@ class ResumeFormatterApp(QMainWindow):
             item = QListWidgetItem(file_path.name)
             self.file_list.addItem(item)
         
-        # Update resume selected section
+        # If in multiple mode and no file is selected for preview, select the first one
+        if not self.single_mode and self.selected_files and self.current_preview_file_index is None:
+            self.current_preview_file_index = 0
+            if self.file_list.count() > 0:
+                self.file_list.setCurrentRow(0)
+        
+        # Update preview when file list changes
         self.update_resume_selected()
     
+    def on_file_list_selection_changed(self):
+        """Handle file list item selection - update preview to show selected file"""
+        if not self.single_mode and self.file_list.currentRow() >= 0:
+            self.current_preview_file_index = self.file_list.currentRow()
+            self.update_resume_selected()
+    
     def update_resume_selected(self):
-        """Update the Resume Selected section with file metadata"""
-        if not self.single_mode:
+        """Update the Resume Selected section with visual preview (like template preview)"""
+        # Check if widgets exist
+        if not hasattr(self, 'resume_preview_text'):
+            self.log_status("⚠ Resume preview widgets not initialized")
             return
         
         if not self.selected_files:
-            self.resume_selected_label.setText("No resume selected")
-            self.resume_selected_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            self.output_preview_label.setText("Select a resume to preview")
+            # Show text preview by default
+            if WEBENGINE_AVAILABLE and hasattr(self, 'resume_preview_web'):
+                self.resume_preview_stack.setCurrentIndex(0)
+            self.resume_preview_text.setPlainText("")
+            self.resume_preview_text.setPlaceholderText("No resume selected")
+            if hasattr(self, 'output_preview_label'):
+                self.output_preview_label.setText("Select a resume to preview")
             return
         
-        file_path = self.selected_files[0]
+        # Determine which file to preview
+        if not self.single_mode and len(self.selected_files) > 1:
+            # In multiple mode, preview the selected file from the list
+            if self.current_preview_file_index is not None and 0 <= self.current_preview_file_index < len(self.selected_files):
+                file_path = self.selected_files[self.current_preview_file_index]
+            else:
+                # No file selected in list, show first file by default
+                file_path = self.selected_files[0]
+                self.current_preview_file_index = 0
+        else:
+            # Single mode or only one file - preview first file
+            file_path = self.selected_files[0]
+            self.current_preview_file_index = 0
+        self.log_status(f"Updating resume preview for: {file_path.name}")
+        
+        if not file_path.exists():
+            # Switch to text widget
+            if hasattr(self, 'resume_preview_stack'):
+                self.resume_preview_stack.setCurrentIndex(0)
+            self.resume_preview_text.setPlainText(f"File not found: {file_path.name}")
+            return
+        
+        # Display based on file type - show visual preview when possible
+        file_ext = file_path.suffix.lower()
+        self.log_status(f"File type: {file_ext}")
+        
+        # Ensure preview stack is visible
+        if hasattr(self, 'resume_preview_stack'):
+            self.resume_preview_stack.setVisible(True)
+            self.log_status("✓ Resume preview stack is visible")
+            # Ensure we're showing the text widget by default (will switch to web if needed)
+            self.resume_preview_stack.setCurrentIndex(0)
+        
         try:
-            file_size = file_path.stat().st_size
-            file_size_mb = file_size / (1024 * 1024)
-            
-            metadata = f"<b>File:</b> {file_path.name}<br>"
-            metadata += f"<b>Size:</b> {file_size_mb:.2f} MB<br>"
-            metadata += f"<b>Path:</b> {str(file_path.parent)}<br>"
-            metadata += f"<b>Type:</b> {file_path.suffix.upper()}"
-            
-            self.resume_selected_label.setText(metadata)
-            self.resume_selected_label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
-            self.output_preview_label.setText(f"Preview will appear here after processing\nFormat: {self.format_combo.currentText()}")
+            if file_ext == '.pdf':
+                # For PDF files, display visually FIRST (before showing text widget)
+                self.log_status("Processing PDF file for visual preview...")
+                # Verify file exists
+                if not file_path.exists():
+                    self.log_status(f"⚠ File does not exist: {file_path}")
+                    self.resume_preview_stack.setCurrentIndex(0)
+                    self._show_pdf_as_text(file_path)
+                    return
+                
+                if WEBENGINE_AVAILABLE and self.resume_preview_web is not None:
+                    try:
+                        self.log_status("Switching to WebEngineView for PDF display...")
+                        # Switch to web widget FIRST (index 1) to ensure it's visible
+                        self.resume_preview_stack.setCurrentIndex(1)
+                        # Force update to ensure widget is shown
+                        self.resume_preview_stack.update()
+                        self.resume_preview_stack.repaint()
+                        # Ensure WebEngineView is visible and sized
+                        self.resume_preview_web.setVisible(True)
+                        self.resume_preview_web.update()
+                        self.resume_preview_web.repaint()
+                        # Now set the URL - QUrl.fromLocalFile handles special characters
+                        file_url = QUrl.fromLocalFile(str(file_path.absolute()))
+                        url_string = file_url.toString()
+                        self.log_status(f"Loading PDF URL: {url_string[:150]}")
+                        # Verify URL is valid
+                        if not file_url.isValid():
+                            raise ValueError(f"Invalid file URL: {url_string}")
+                        self.resume_preview_web.setUrl(file_url)
+                        # Force WebEngineView to update and repaint
+                        self.resume_preview_web.update()
+                        self.resume_preview_web.repaint()
+                        self.log_status("✓ PDF URL set, waiting for WebEngine to load...")
+                        if hasattr(self, 'output_preview_label'):
+                            self.output_preview_label.setText(f"Preview will appear here after processing\nFormat: {self.format_combo.currentText()}")
+                        self.log_status("✓ PDF visual preview initialized")
+                        return
+                    except Exception as e:
+                        # Fallback to text extraction
+                        error_msg = str(e)
+                        self.log_status(f"⚠ PDF display error: {error_msg[:150]}, falling back to text")
+                        # Switch back to text widget (index 0)
+                        self.resume_preview_stack.setCurrentIndex(0)
+                        self._show_pdf_as_text(file_path)
+                else:
+                    if not WEBENGINE_AVAILABLE:
+                        self.log_status("⚠ WebEngine not available, using text preview")
+                    elif self.resume_preview_web is None:
+                        self.log_status("⚠ resume_preview_web widget not found, using text preview")
+                    # Ensure text widget is shown (index 0)
+                    self.resume_preview_stack.setCurrentIndex(0)
+                    self._show_pdf_as_text(file_path)
+            elif file_ext in ['.docx', '.dotx']:
+                # For DOCX/DOTX, convert to PDF first for pixel-perfect visual preview
+                self.log_status("Converting resume to PDF for visual preview...")
+                pdf_path = None
+                try:
+                    pdf_path = self._convert_docx_to_pdf_for_preview(file_path, file_ext)
+                    if pdf_path:
+                        self.log_status(f"✓ PDF conversion successful: {pdf_path.name} ({pdf_path.stat().st_size} bytes)")
+                    else:
+                        self.log_status("⚠ PDF conversion returned None")
+                except Exception as e:
+                    error_msg = str(e)
+                    error_type = type(e).__name__
+                    self.log_status(f"⚠ PDF conversion error ({error_type}): {error_msg[:200]}")
+                    pdf_path = None
+                
+                if pdf_path and WEBENGINE_AVAILABLE and self.resume_preview_web is not None:
+                    try:
+                        # Display PDF visually
+                        self.log_status("Displaying PDF in visual preview...")
+                        # Switch to web widget FIRST (index 1) to ensure it's visible
+                        self.resume_preview_stack.setCurrentIndex(1)
+                        # Force update to ensure widget is shown
+                        self.resume_preview_stack.update()
+                        # Now set the URL
+                        file_url = QUrl.fromLocalFile(str(pdf_path.absolute()))
+                        self.log_status(f"Loading PDF URL: {file_url.toString()[:100]}")
+                        self.resume_preview_web.setUrl(file_url)
+                        # Force WebEngineView to update
+                        self.resume_preview_web.update()
+                        self.log_status("✓ PDF URL set, waiting for WebEngine to load...")
+                        if hasattr(self, 'output_preview_label'):
+                            self.output_preview_label.setText(f"Preview will appear here after processing\nFormat: {self.format_combo.currentText()}")
+                        self.log_status("✓ PDF preview displayed successfully")
+                        return
+                    except Exception as e:
+                        # Fallback to text extraction
+                        error_msg = str(e)
+                        self.log_status(f"⚠ PDF display failed: {error_msg[:150]}, falling back to text")
+                        # Switch back to text widget (index 0)
+                        self.resume_preview_stack.setCurrentIndex(0)
+                        self._show_docx_as_text(file_path, file_ext)
+                else:
+                    # Fallback to text extraction
+                    if not pdf_path:
+                        self.log_status("⚠ No PDF path available, using text preview")
+                    elif not WEBENGINE_AVAILABLE:
+                        self.log_status("⚠ WebEngine not available, using text preview")
+                    elif self.resume_preview_web is None:
+                        self.log_status("⚠ resume_preview_web widget not found, using text preview")
+                    # Switch to text widget (index 0)
+                    self.resume_preview_stack.setCurrentIndex(0)
+                    self._show_docx_as_text(file_path, file_ext)
+            elif file_ext == '.txt':
+                # For TXT files, show the content
+                try:
+                    with open(file_path, 'r', encoding='utf-8', errors='ignore') as f:
+                        content = f.read()
+                    
+                    if not content.strip():
+                        self.resume_preview_text.setPlainText("File is empty")
+                        return
+                    
+                    # Limit preview to first 10000 characters
+                    if len(content) > 10000:
+                        content = content[:10000] + f"\n\n... ({len(content) - 10000} more characters)"
+                    self.resume_preview_text.setPlainText(content)
+                    self.output_preview_label.setText(f"Preview will appear here after processing\nFormat: {self.format_combo.currentText()}")
+                except UnicodeDecodeError:
+                    # Try different encodings
+                    for encoding in ['latin-1', 'cp1252', 'iso-8859-1']:
+                        try:
+                            with open(file_path, 'r', encoding=encoding, errors='ignore') as f:
+                                content = f.read()
+                            if len(content) > 10000:
+                                content = content[:10000] + f"\n\n... ({len(content) - 10000} more characters)"
+                            self.resume_preview_text.setPlainText(content)
+                            self.output_preview_label.setText(f"Preview will appear here after processing\nFormat: {self.format_combo.currentText()}")
+                            return
+                        except:
+                            continue
+                    self.resume_preview_text.setPlainText("Could not decode file (encoding issue)")
+                except Exception as e:
+                    self.resume_preview_text.setPlainText(f"Error reading file: {str(e)}")
+            else:
+                # For unknown file types, show metadata
+                try:
+                    file_size = file_path.stat().st_size
+                    file_size_mb = file_size / (1024 * 1024)
+                    metadata = f"File: {file_path.name}\n"
+                    metadata += f"Size: {file_size_mb:.2f} MB\n"
+                    metadata += f"Type: {file_ext.upper()}\n\n"
+                    metadata += "Preview not available for this file type."
+                    self.resume_preview_text.setPlainText(metadata)
+                except Exception as e:
+                    self.resume_preview_text.setPlainText(f"Error reading file: {str(e)}")
         except Exception as e:
-            self.resume_selected_label.setText(f"Error reading file: {str(e)}")
-            self.resume_selected_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            error_msg = str(e)
+            error_type = type(e).__name__
+            self.log_status(f"⚠ Resume preview error ({error_type}): {error_msg[:200]}")
+            import traceback
+            import logging
+            logging.error(f"Resume preview error: {traceback.format_exc()}")
+            # Switch to text widget
+            if hasattr(self, 'resume_preview_stack'):
+                self.resume_preview_stack.setCurrentIndex(0)
+            self.resume_preview_text.setPlainText(f"Error loading preview: {error_msg}")
     
     def clear_files(self):
         """Clear selected files"""
         self.selected_files = []
+        self.current_preview_file_index = None
         self.file_list.clear()
         self.log_status("Files cleared")
+        self.update_resume_selected()
     
     def upload_files(self):
         """Upload and process selected files"""
@@ -1239,28 +1470,54 @@ class ResumeFormatterApp(QMainWindow):
             # Display based on file type - show visual preview when possible
             file_ext = Path(original_filename).suffix.lower()
             
-            # Show text preview by default
-            if WEBENGINE_AVAILABLE and hasattr(self, 'template_preview_web'):
-                self.template_preview_web.hide()
-            self.template_preview_text.show()
-            
             if file_ext == '.pdf':
                 # For PDF files, display visually
-                if WEBENGINE_AVAILABLE and hasattr(self, 'template_preview_web'):
+                if WEBENGINE_AVAILABLE and self.template_preview_web is not None:
                     try:
-                        self.template_preview_text.hide()
-                        self.template_preview_web.show()
+                        # Verify file exists
+                        if not temp_file_path.exists():
+                            self.log_status(f"⚠ Template file does not exist: {temp_file_path}")
+                            self.template_preview_stack.setCurrentIndex(0)
+                            self._show_pdf_as_text(temp_file_path)
+                            return
+                        
+                        # Switch to web widget FIRST (index 1) to ensure it's visible
+                        self.template_preview_stack.setCurrentIndex(1)
+                        # Force update to ensure widget is shown
+                        self.template_preview_stack.update()
+                        self.template_preview_stack.repaint()
+                        # Ensure WebEngineView is visible and sized
+                        self.template_preview_web.setVisible(True)
+                        self.template_preview_web.update()
+                        self.template_preview_web.repaint()
+                        # Now set the URL
                         file_url = QUrl.fromLocalFile(str(temp_file_path.absolute()))
+                        url_string = file_url.toString()
+                        self.log_status(f"Loading template PDF URL: {url_string[:150]}")
+                        # Verify URL is valid
+                        if not file_url.isValid():
+                            raise ValueError(f"Invalid file URL: {url_string}")
                         self.template_preview_web.setUrl(file_url)
+                        # Force WebEngineView to update and repaint
+                        self.template_preview_web.update()
+                        self.template_preview_web.repaint()
+                        self.log_status("✓ Template PDF URL set, waiting for WebEngine to load...")
                         # Keep temp file for preview (will be cleaned up on next preview)
                         return
                     except Exception as e:
                         # Fallback to text extraction
-                        if hasattr(self, 'template_preview_web'):
-                            self.template_preview_web.hide()
-                        self.template_preview_text.show()
+                        error_msg = str(e)
+                        self.log_status(f"⚠ Template PDF display error: {error_msg[:150]}, falling back to text")
+                        # Switch back to text widget (index 0)
+                        self.template_preview_stack.setCurrentIndex(0)
                         self._show_pdf_as_text(temp_file_path)
                 else:
+                    if not WEBENGINE_AVAILABLE:
+                        self.log_status("⚠ WebEngine not available, using text preview")
+                    elif self.template_preview_web is None:
+                        self.log_status("⚠ template_preview_web widget not found, using text preview")
+                    # Ensure text widget is shown (index 0)
+                    self.template_preview_stack.setCurrentIndex(0)
                     self._show_pdf_as_text(temp_file_path)
             elif file_ext in ['.docx', '.dotx']:
                 # For DOCX/DOTX, convert to PDF first for pixel-perfect visual preview
@@ -1280,20 +1537,40 @@ class ResumeFormatterApp(QMainWindow):
                     logging.error(f"PDF conversion error: {error_type} - {error_msg}")
                     pdf_path = None
                 
-                if pdf_path and WEBENGINE_AVAILABLE and hasattr(self, 'template_preview_web'):
+                if pdf_path and WEBENGINE_AVAILABLE and self.template_preview_web is not None:
                     try:
                         self.log_status("✓ PDF conversion successful, displaying visual preview...")
-                        self.template_preview_text.hide()
-                        self.template_preview_web.show()
+                        # Switch to web widget FIRST (index 1) to ensure it's visible
+                        self.template_preview_stack.setCurrentIndex(1)
+                        # Force update to ensure widget is shown
+                        self.template_preview_stack.update()
+                        self.template_preview_stack.repaint()
+                        # Ensure WebEngineView is visible and sized
+                        self.template_preview_web.setVisible(True)
+                        self.template_preview_web.update()
+                        self.template_preview_web.repaint()
+                        # Now set the URL
                         file_url = QUrl.fromLocalFile(str(pdf_path.absolute()))
+                        url_string = file_url.toString()
+                        self.log_status(f"Loading template PDF URL: {url_string[:150]}")
+                        # Verify URL is valid
+                        if not file_url.isValid():
+                            raise ValueError(f"Invalid file URL: {url_string}")
                         self.template_preview_web.setUrl(file_url)
+                        # Force WebEngineView to update and repaint
+                        self.template_preview_web.update()
+                        self.template_preview_web.repaint()
+                        self.log_status("✓ Template PDF URL set, waiting for WebEngine to load...")
                         # Clean up original temp file, keep PDF for preview
                         if temp_file_path.exists():
                             temp_file_path.unlink()
                         return
                     except Exception as e:
                         # If PDF display fails, try HTML conversion as fallback
-                        self.log_status(f"⚠ PDF display failed: {str(e)}, trying HTML conversion...")
+                        error_msg = str(e)
+                        self.log_status(f"⚠ Template PDF display failed: {error_msg[:150]}, trying HTML conversion...")
+                        # Switch back to text widget (index 0)
+                        self.template_preview_stack.setCurrentIndex(0)
                         pass
                 elif not pdf_path:
                     self.log_status("⚠ PDF conversion failed, trying HTML conversion...")
@@ -1311,21 +1588,38 @@ class ResumeFormatterApp(QMainWindow):
                 
                 # Fallback: Try HTML conversion (may not preserve exact appearance)
                 html_path = self._convert_docx_to_html_for_preview(temp_file_path, file_ext)
-                if html_path and WEBENGINE_AVAILABLE and hasattr(self, 'template_preview_web'):
+                if html_path and WEBENGINE_AVAILABLE and self.template_preview_web is not None:
                     try:
-                        self.template_preview_text.hide()
-                        self.template_preview_web.show()
+                        # Switch to web widget FIRST (index 1) to ensure it's visible
+                        self.template_preview_stack.setCurrentIndex(1)
+                        self.template_preview_stack.update()
+                        self.template_preview_stack.repaint()
+                        # Ensure WebEngineView is visible and sized
+                        self.template_preview_web.setVisible(True)
+                        self.template_preview_web.update()
+                        self.template_preview_web.repaint()
+                        # Now set the URL
                         file_url = QUrl.fromLocalFile(str(html_path.absolute()))
+                        url_string = file_url.toString()
+                        self.log_status(f"Loading template HTML URL: {url_string[:150]}")
+                        # Verify URL is valid
+                        if not file_url.isValid():
+                            raise ValueError(f"Invalid file URL: {url_string}")
                         self.template_preview_web.setUrl(file_url)
+                        # Force WebEngineView to update and repaint
+                        self.template_preview_web.update()
+                        self.template_preview_web.repaint()
+                        self.log_status("✓ Template HTML URL set, waiting for WebEngine to load...")
                         # Clean up original temp file, keep HTML for preview
                         if temp_file_path.exists():
                             temp_file_path.unlink()
                         return
                     except Exception as e:
                         # Final fallback to text extraction
-                        if hasattr(self, 'template_preview_web'):
-                            self.template_preview_web.hide()
-                        self.template_preview_text.show()
+                        error_msg = str(e)
+                        self.log_status(f"⚠ Template HTML display failed: {error_msg[:150]}, falling back to text")
+                        # Switch back to text widget (index 0)
+                        self.template_preview_stack.setCurrentIndex(0)
                         if html_path and html_path.exists():
                             html_path.unlink()
                         if pdf_path and pdf_path.exists():
@@ -1333,9 +1627,14 @@ class ResumeFormatterApp(QMainWindow):
                         self._show_docx_as_text(temp_file_path, file_ext)
                 else:
                     # Final fallback to text extraction
-                    if hasattr(self, 'template_preview_web'):
-                        self.template_preview_web.hide()
-                    self.template_preview_text.show()
+                    if not html_path:
+                        self.log_status("⚠ HTML conversion failed, using text preview")
+                    elif not WEBENGINE_AVAILABLE:
+                        self.log_status("⚠ WebEngine not available, using text preview")
+                    elif self.template_preview_web is None:
+                        self.log_status("⚠ template_preview_web widget not found, using text preview")
+                    # Switch to text widget (index 0)
+                    self.template_preview_stack.setCurrentIndex(0)
                     if pdf_path and pdf_path.exists():
                         pdf_path.unlink()
                     self._show_docx_as_text(temp_file_path, file_ext)
@@ -1487,8 +1786,8 @@ class ResumeFormatterApp(QMainWindow):
         except Exception as e:
             error_msg = str(e)
             if WEBENGINE_AVAILABLE and hasattr(self, 'template_preview_web'):
-                self.template_preview_web.hide()
-            self.template_preview_text.show()
+                # Switch to text widget (index 0)
+                self.template_preview_stack.setCurrentIndex(0)
             self.template_preview_text.setPlainText(f"Error loading template preview: {error_msg}\n\nTemplate: {self.current_template_name}")
             self.log_status(f"⚠ Could not load template preview: {error_msg}")
     
@@ -1687,85 +1986,109 @@ class ResumeFormatterApp(QMainWindow):
             
             # Convert to PDF using LibreOffice directly via subprocess
             # This preserves exact visual appearance including logos/images
-                
-                # Find LibreOffice executable
-                lo_path = None
-                if os.name == 'posix':  # macOS/Linux
-                    # Check standard macOS location
-                    mac_path = "/Applications/LibreOffice.app/Contents/MacOS/soffice"
-                    if os.path.exists(mac_path):
-                        lo_path = mac_path
-                    else:
-                        # Try to find in PATH
-                        try:
-                            result = subprocess.run(['which', 'soffice'], capture_output=True, text=True)
-                            if result.returncode == 0:
-                                lo_path = result.stdout.strip()
-                        except:
-                            pass
-                else:  # Windows
-                    # Try common Windows locations
-                    win_paths = [
-                        r"C:\Program Files\LibreOffice\program\soffice.exe",
-                        r"C:\Program Files (x86)\LibreOffice\program\soffice.exe",
-                    ]
-                    for path in win_paths:
-                        if os.path.exists(path):
-                            lo_path = path
-                            break
-                
-                if not lo_path:
-                    raise Exception("LibreOffice not found. Please install LibreOffice.")
-                
-                # Convert using LibreOffice directly
-                cmd = [
-                    lo_path,
-                    '--headless',
-                    '--convert-to', 'pdf',
-                    '--outdir', str(pdf_path.parent),
-                    str(preview_file_path)
-                ]
-                
-                result = subprocess.run(
-                    cmd,
-                    capture_output=True,
-                    text=True,
-                    timeout=30
-                )
-                
-                if result.returncode != 0:
-                    error_msg = result.stderr or result.stdout or "Unknown error"
-                    raise Exception(f"LibreOffice conversion failed (code {result.returncode}): {error_msg[:200]}")
-                
-                # LibreOffice creates PDF with same name in output directory
-                expected_pdf = pdf_path.parent / preview_file_path.with_suffix('.pdf').name
-                
-                # Check if PDF was created (LibreOffice uses the input filename)
-                if expected_pdf.exists() and expected_pdf.stat().st_size > 0:
-                    # Move/rename to our desired path
-                    if expected_pdf != pdf_path:
-                        expected_pdf.replace(pdf_path)
-                    # Clean up converted DOCX if we created it
-                    if file_ext == '.dotx' and preview_file_path != docx_path and preview_file_path.exists():
-                        preview_file_path.unlink()
-                    return pdf_path
+            # Find LibreOffice executable
+            lo_path = None
+            if os.name == 'posix':  # macOS/Linux
+                # Check standard macOS location
+                mac_path = "/Applications/LibreOffice.app/Contents/MacOS/soffice"
+                if os.path.exists(mac_path):
+                    lo_path = mac_path
                 else:
-                    # Check if PDF was created with a different name (LibreOffice sometimes modifies names)
-                    pdf_dir = pdf_path.parent
-                    pdf_files = list(pdf_dir.glob(f"{preview_file_path.stem}*.pdf"))
-                    if pdf_files:
-                        found_pdf = pdf_files[0]
-                        if found_pdf.stat().st_size > 0:
-                            if found_pdf != pdf_path:
-                                found_pdf.replace(pdf_path)
-                            # Clean up converted DOCX if we created it
-                            if file_ext == '.dotx' and preview_file_path != docx_path and preview_file_path.exists():
-                                preview_file_path.unlink()
-                            return pdf_path
-                    
-                    # No PDF found - raise error with details
-                    all_pdfs = list(pdf_dir.glob('*.pdf'))
-                    raise Exception(f"PDF conversion completed but file not found. Expected: {expected_pdf}, Found PDFs: {[str(p) for p in all_pdfs]}")
+                    # Try to find in PATH
+                    try:
+                        result = subprocess.run(['which', 'soffice'], capture_output=True, text=True)
+                        if result.returncode == 0:
+                            lo_path = result.stdout.strip()
+                    except:
+                        pass
+            else:  # Windows
+                # Try common Windows locations
+                win_paths = [
+                    r"C:\Program Files\LibreOffice\program\soffice.exe",
+                    r"C:\Program Files (x86)\LibreOffice\program\soffice.exe",
+                ]
+                for path in win_paths:
+                    if os.path.exists(path):
+                        lo_path = path
+                        break
+            
+            if not lo_path:
+                raise Exception("LibreOffice not found. Please install LibreOffice.")
+            
+            # Convert using LibreOffice directly
+            # Use --headless to run without GUI, --invisible on macOS for better hiding
+            # --nologo prevents splash screen, --nodefault prevents opening default document
+            # --nolockcheck prevents lock checking dialogs
+            cmd = [
+                lo_path,
+                '--headless',
+                '--invisible',  # Additional flag for macOS to prevent dock icon
+                '--nologo',
+                '--nodefault',
+                '--nolockcheck',
+                '--convert-to', 'pdf',
+                '--outdir', str(pdf_path.parent),
+                str(preview_file_path)
+            ]
+            
+            # Log the conversion command for debugging
+            import logging
+            logging.debug(f"Running LibreOffice conversion: {' '.join(cmd)}")
+            
+            # On macOS, set environment variables to prevent dock icon and use headless plugin
+            env = os.environ.copy()
+            if os.name == 'posix':  # macOS/Linux
+                env['SAL_USE_VCLPLUGIN'] = 'headless'
+                # Prevent macOS from showing app in dock
+                env['AQUA_NATIVE_MENUS'] = '0'
+            
+            result = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=60,  # Increased timeout for large files
+                env=env
+            )
+            
+            # Log the result
+            if result.returncode == 0:
+                logging.debug(f"LibreOffice conversion succeeded: {result.stdout[:200]}")
+            else:
+                logging.warning(f"LibreOffice conversion failed (code {result.returncode}): {result.stderr[:200]}")
+            
+            if result.returncode != 0:
+                error_msg = result.stderr or result.stdout or "Unknown error"
+                raise Exception(f"LibreOffice conversion failed (code {result.returncode}): {error_msg[:200]}")
+            
+            # LibreOffice creates PDF with same name in output directory
+            expected_pdf = pdf_path.parent / preview_file_path.with_suffix('.pdf').name
+            
+            # Check if PDF was created (LibreOffice uses the input filename)
+            if expected_pdf.exists() and expected_pdf.stat().st_size > 0:
+                # Move/rename to our desired path
+                if expected_pdf != pdf_path:
+                    expected_pdf.replace(pdf_path)
+                # Clean up converted DOCX if we created it
+                if file_ext == '.dotx' and preview_file_path != docx_path and preview_file_path.exists():
+                    preview_file_path.unlink()
+                return pdf_path
+            else:
+                # Check if PDF was created with a different name (LibreOffice sometimes modifies names)
+                pdf_dir = pdf_path.parent
+                pdf_files = list(pdf_dir.glob(f"{preview_file_path.stem}*.pdf"))
+                if pdf_files:
+                    found_pdf = pdf_files[0]
+                    if found_pdf.stat().st_size > 0:
+                        if found_pdf != pdf_path:
+                            found_pdf.replace(pdf_path)
+                        # Clean up converted DOCX if we created it
+                        if file_ext == '.dotx' and preview_file_path != docx_path and preview_file_path.exists():
+                            preview_file_path.unlink()
+                        return pdf_path
+                
+                # No PDF found - raise error with details
+                all_pdfs = list(pdf_dir.glob('*.pdf'))
+                raise Exception(f"PDF conversion completed but file not found. Expected: {expected_pdf}, Found PDFs: {[str(p) for p in all_pdfs]}")
         except Exception as e:
             import logging
             error_msg = str(e)
@@ -1884,8 +2207,14 @@ class ResumeFormatterApp(QMainWindow):
                     # Update local template data
                     template["locked"] = is_locked
                     
-                    # Reload templates to get updated state
-                    self.load_templates()
+                    # Reload templates list without updating preview (to avoid triggering LibreOffice)
+                    try:
+                        response = self.api_client.list_templates()
+                        self.templates = response.get("templates", [])
+                        # Update lock checkbox state based on updated template data
+                        self.update_lock_checkbox_state()
+                    except Exception as e:
+                        self.log_status(f"⚠ Could not reload templates: {str(e)}")
                     
                     self.log_status(f"✓ Template {action} successfully")
                 except Exception as e:
